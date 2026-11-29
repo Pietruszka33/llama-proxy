@@ -1,0 +1,9 @@
+[Unit]
+Description=pi2 llama-server (on-demand, wzbudzany przez gateway)
+
+[Service]
+ExecStart=/home/pietruszka/Dev/recipes-qwen3.8-27b-5070ti/pi2-llama-server
+Restart=no
+
+[Install]
+WantedBy=default.target

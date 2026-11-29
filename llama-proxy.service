@@ -1,0 +1,10 @@
+[Unit]
+Description=pi2 llama on-demand gateway (auto-unload VRAM)
+
+[Service]
+ExecStart=/usr/bin/python3 /home/pietruszka/Dev/llama-proxy.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
