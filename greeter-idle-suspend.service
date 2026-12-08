@@ -1,0 +1,14 @@
+# /etc/systemd/system/greeter-idle-suspend.service
+[Unit]
+Description=Usypianie systemu na ekranie logowania po bezczynności
+After=systemd-logind.service
+Wants=systemd-logind.service
+
+[Service]
+ExecStart=/usr/local/lib/greeter-idle-suspend.sh
+Environment=IDLE_SECS=900
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

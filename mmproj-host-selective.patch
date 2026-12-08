@@ -1,0 +1,157 @@
+diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
+index 1cd81eeae..4a75f3c17 100644
+--- a/ggml/include/ggml-cuda.h
++++ b/ggml/include/ggml-cuda.h
+@@ -33,6 +33,9 @@ GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backen
+ // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
+ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(void);
+ 
++// Dedicated pinned-host buffer type used only by the multimodal projector.
++GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_mmproj_host_buffer_type(ggml_backend_dev_t dev);
++
+ GGML_BACKEND_API int  ggml_backend_cuda_get_device_count(void);
+ GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
+ GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f9e29c4e5..a6ffeb38c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1323,6 +1323,57 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
+     return &ggml_backend_cuda_buffer_type_host;
+ }
+ 
++static const char * ggml_backend_cuda_mmproj_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
++    GGML_UNUSED(buft);
++    return GGML_CUDA_NAME "_MMProj_Host";
++}
++
++static bool ggml_backend_buft_is_cuda_mmproj_host(ggml_backend_buffer_type_t buft) {
++    return buft && buft->iface.get_name == ggml_backend_cuda_mmproj_host_buffer_type_name;
++}
++
++ggml_backend_buffer_type_t ggml_backend_cuda_mmproj_host_buffer_type(ggml_backend_dev_t dev) {
++    if (!dev) {
++        return nullptr;
++    }
++
++    static std::mutex mutex;
++    static ggml_backend_buffer_type types[GGML_CUDA_MAX_DEVICES] = {};
++    static ggml_backend_dev_t type_devices[GGML_CUDA_MAX_DEVICES] = {};
++
++    std::lock_guard<std::mutex> lock(mutex);
++
++    ggml_backend_reg_t reg = ggml_backend_cuda_reg();
++    const int n_devices = ggml_backend_cuda_get_device_count();
++
++    for (int i = 0; i < n_devices && i < GGML_CUDA_MAX_DEVICES; ++i) {
++        if (ggml_backend_reg_dev_get(reg, i) != dev) {
++            continue;
++        }
++
++        if (type_devices[i] == nullptr) {
++            types[i] = {
++                /* .iface    = */ {
++                    /* .get_name         = */ ggml_backend_cuda_mmproj_host_buffer_type_name,
++                    /* .alloc_buffer     = */ ggml_backend_cuda_host_buffer_type_alloc_buffer,
++                    /* .get_alignment    = */ ggml_backend_cpu_buffer_type()->iface.get_alignment,
++                    /* .get_max_size     = */ NULL,
++                    /* .get_alloc_size   = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
++                    /* .is_host          = */ ggml_backend_cpu_buffer_type()->iface.is_host,
++                },
++                /* .device   = */ dev,
++                /* .context  = */ nullptr,
++            };
++
++            type_devices[i] = dev;
++        }
++
++        return &types[i];
++    }
++
++    return nullptr;
++}
++
+ //static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
+ //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
+ //}
+@@ -5925,7 +5976,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     if (node->src[j] != nullptr) {
+                         assert(node->src[j]->buffer);
+                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+-                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
++                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
++                               ggml_backend_buft_is_cuda_mmproj_host(node->src[j]->buffer->buft));
+                     }
+                 }
+ #else
+@@ -7188,7 +7240,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
+-    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
++    const bool regular_host = integrated && ggml_backend_buft_is_cuda_host(buft);
++    const bool mmproj_host = ggml_backend_buft_is_cuda_mmproj_host(buft) && buft->device == dev;
++
++    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) ||
++           regular_host || mmproj_host;
+ }
+ 
+ static int64_t get_op_batch_size(const ggml_tensor * op) {
+diff --git a/tools/mtmd/clip.cpp b/tools/mtmd/clip.cpp
+index 62d146e1d..5815c5e42 100644
+--- a/tools/mtmd/clip.cpp
++++ b/tools/mtmd/clip.cpp
+@@ -8,6 +8,9 @@
+ #include "ggml-cpp.h"
+ #include "ggml-alloc.h"
+ #include "ggml-backend.h"
++#ifdef GGML_USE_CUDA
++#include "ggml-cuda.h"
++#endif
+ #include "gguf.h"
+ 
+ #include <algorithm>
+@@ -3623,7 +3626,43 @@ struct clip_model_loader {
+ 
+             // alloc memory and offload data
+             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
++            const bool use_cuda_host = std::getenv("GGML_CUDA_MMPROJ_HOST") != nullptr;
++
++            if (use_cuda_host) {
++#ifdef GGML_USE_CUDA
++                ggml_backend_dev_t dev = ctx_clip.backend
++                    ? ggml_backend_get_device(ctx_clip.backend) : nullptr;
++                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++                const char * reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
++
++                if (!reg_name || std::strcmp(reg_name, "CUDA") != 0) {
++                    throw std::runtime_error(
++                        "GGML_CUDA_MMPROJ_HOST requires the CUDA mmproj backend");
++                }
++
++                buft = ggml_backend_cuda_mmproj_host_buffer_type(dev);
++
++                if (!buft || !ggml_backend_dev_supports_buft(dev, buft)) {
++                    throw std::runtime_error(
++                        "CUDA backend does not support the dedicated mmproj host buffer");
++                }
++
++                LOG_INF("%s: mmproj weights using dedicated CUDA pinned host memory; compute backend remains %s\n",
++                        __func__, ggml_backend_name(ctx_clip.backend));
++#else
++                throw std::runtime_error(
++                    "GGML_CUDA_MMPROJ_HOST requested but this build has no CUDA backend");
++#endif
++            }
++
+             ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
++
++            if (use_cuda_host &&
++                (!ctx_clip.buf || ggml_backend_buffer_get_type(ctx_clip.buf.get()) != buft)) {
++                throw std::runtime_error(
++                    "CUDA pinned host allocation failed; refusing CPU fallback for mmproj");
++            }
++
+             ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+             // read the weight from file
+             if (!ctx_clip.no_alloc) {
